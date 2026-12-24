@@ -163,6 +163,8 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
       if (!first_frame) {
         glDeleteTextures(1, &self->mpv_texture);
         glDeleteFramebuffers(1, &self->fbo);
+        glDeleteTextures(1, &self->export_texture);
+        glDeleteFramebuffers(1, &self->export_fbo);
         if (self->egl_image != EGL_NO_IMAGE_KHR) {
           eglDestroyImageKHR(egl_display, self->egl_image);
         }
@@ -265,9 +267,11 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
     // Render mpv frame to mpv's texture
     mpv_opengl_fbo fbo{(gint32)self->fbo, required_width, required_height, 0};
     int flip_y = 0;
+    int block_for_target_time = 0;
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
         {MPV_RENDER_PARAM_FLIP_Y, &flip_y},
+        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time},
         {MPV_RENDER_PARAM_INVALID, NULL},
     };
     mpv_render_context_render(render_context, params);
