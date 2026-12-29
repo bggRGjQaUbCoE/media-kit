@@ -23,6 +23,13 @@ G_DECLARE_FINAL_TYPE(TextureGL, texture_gl, TEXTURE_GL, TEXTURE_GL, FlTextureGL)
 TextureGL* texture_gl_new(VideoOutput* video_output);
 
 /**
+ * @brief Detaches the texture from its |VideoOutput|, waits for any in-flight
+ * populate on the raster thread, and releases mpv-side GL/EGLImage resources
+ * before |VideoOutput| destroys its render context and isolated EGL context.
+ */
+void texture_gl_detach(TextureGL* self);
+
+/**
  * @brief Populates texture with video frame.
  */
 gboolean texture_gl_populate_texture(FlTextureGL* texture,

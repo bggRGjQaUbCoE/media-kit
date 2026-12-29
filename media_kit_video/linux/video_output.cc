@@ -65,6 +65,10 @@ static void video_output_dispose(GObject* object) {
   if (self->texture_gl) {
     fl_texture_registrar_unregister_texture(self->texture_registrar,
                                             FL_TEXTURE(self->texture_gl));
+    // Wait for any in-flight raster-thread populate to finish and release
+    // mpv-side GL/EGLImage resources before freeing mpv_render_context and
+    // destroying the isolated EGL context.
+    texture_gl_detach(self->texture_gl);
     
     // Free mpv_render_context with our own isolated EGL context current,
     // whatever this thread had current (GDK's GL context on the platform
@@ -93,7 +97,7 @@ static void video_output_dispose(GObject* object) {
       self->egl_context = EGL_NO_CONTEXT;
     }
     
-    g_object_unref(self->texture_gl);
+    g_clear_object(&self->texture_gl);
   }
   // S/W
   if (self->texture_sw) {
@@ -316,7 +320,10 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
           // An output drawn in S/W keeps neither the texture nor the context
           // of the H/W path
           if (!hardware_acceleration_supported) {
-            g_clear_object(&self->texture_gl);
+            if (self->texture_gl != NULL) {
+              texture_gl_detach(self->texture_gl);
+              g_clear_object(&self->texture_gl);
+            }
             eglDestroyContext(self->egl_display, self->egl_context);
             self->egl_context = EGL_NO_CONTEXT;
           }
