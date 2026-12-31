@@ -35,23 +35,40 @@ struct _VideoOutput {
   gpointer texture_update_callback_context;
   FlTextureRegistrar* texture_registrar;
   gboolean destroyed;
+  // ID of the idle source queued by the S/W update callback (0 if none), so
+  // that it can be removed in |video_output_dispose|. Guarded by |idle_mutex|.
+  GMutex idle_mutex;
+  guint idle_source_id;
 };
 
 G_DEFINE_TYPE(VideoOutput, video_output, G_TYPE_OBJECT)
 
 static void video_output_dispose(GObject* object) {
   VideoOutput* self = VIDEO_OUTPUT(object);
-  self->destroyed = TRUE;
+  g_atomic_int_set(&self->destroyed, TRUE);
   
   // Make sure that no more callbacks are invoked from mpv.
   if (self->render_context) {
     mpv_render_context_set_update_callback(self->render_context, NULL, NULL);
   }
 
+  // mpv can no longer queue an idle source at this point. Remove the one that
+  // may still be queued, otherwise it runs after this object is finalized.
+  g_mutex_lock(&self->idle_mutex);
+  if (self->idle_source_id != 0) {
+    g_source_remove(self->idle_source_id);
+    self->idle_source_id = 0;
+  }
+  g_mutex_unlock(&self->idle_mutex);
+
   // H/W
   if (self->texture_gl) {
     fl_texture_registrar_unregister_texture(self->texture_registrar,
                                             FL_TEXTURE(self->texture_gl));
+    // Wait for any in-flight raster-thread populate to finish and release
+    // mpv-side GL/EGLImage resources before freeing mpv_render_context and
+    // destroying the isolated EGL context.
+    texture_gl_detach(self->texture_gl);
     
     // Free mpv_render_context with our own isolated EGL context current,
     // whatever this thread had current (GDK's GL context on the platform
@@ -80,26 +97,36 @@ static void video_output_dispose(GObject* object) {
       self->egl_context = EGL_NO_CONTEXT;
     }
     
-    g_object_unref(self->texture_gl);
+    g_clear_object(&self->texture_gl);
   }
   // S/W
   if (self->texture_sw) {
     fl_texture_registrar_unregister_texture(self->texture_registrar,
                                             FL_TEXTURE(self->texture_sw));
-    g_free(self->pixel_buffer);
-    g_object_unref(self->texture_sw);
+    // The pixel buffer is owned by the texture, which may outlive this object
+    // for as long as Flutter holds a reference to it. Unlink it from |self|.
+    texture_sw_detach(self->texture_sw);
+    self->pixel_buffer = NULL;
+    g_clear_object(&self->texture_sw);
     if (self->render_context != NULL) {
       mpv_render_context_free(self->render_context);
       self->render_context = NULL;
     }
   }
   
-  g_mutex_clear(&self->mutex);
   G_OBJECT_CLASS(video_output_parent_class)->dispose(object);
+}
+
+static void video_output_finalize(GObject* object) {
+  VideoOutput* self = VIDEO_OUTPUT(object);
+  g_mutex_clear(&self->mutex);
+  g_mutex_clear(&self->idle_mutex);
+  G_OBJECT_CLASS(video_output_parent_class)->finalize(object);
 }
 
 static void video_output_class_init(VideoOutputClass* klass) {
   G_OBJECT_CLASS(klass)->dispose = video_output_dispose;
+  G_OBJECT_CLASS(klass)->finalize = video_output_finalize;
 }
 
 static void video_output_init(VideoOutput* self) {
@@ -119,6 +146,8 @@ static void video_output_init(VideoOutput* self) {
   self->texture_registrar = NULL;
   self->destroyed = FALSE;
   g_mutex_init(&self->mutex);
+  g_mutex_init(&self->idle_mutex);
+  self->idle_source_id = 0;
 }
 
 // Since Flutter 3.38 the engine's EGL context is current on the raster thread
@@ -255,7 +284,7 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                     self->render_context,
                     [](void* data) {
                       VideoOutput* self = (VideoOutput*)data;
-                      if (self->destroyed) {
+                      if (g_atomic_int_get(&self->destroyed)) {
                         return;
                       }
                       fl_texture_registrar_mark_texture_frame_available(
@@ -291,7 +320,10 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
           // An output drawn in S/W keeps neither the texture nor the context
           // of the H/W path
           if (!hardware_acceleration_supported) {
-            g_clear_object(&self->texture_gl);
+            if (self->texture_gl != NULL) {
+              texture_gl_detach(self->texture_gl);
+              g_clear_object(&self->texture_gl);
+            }
             eglDestroyContext(self->egl_display, self->egl_context);
             self->egl_context = EGL_NO_CONTEXT;
           }
@@ -309,9 +341,10 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
     g_printerr("media_kit: VideoOutput: S/W rendering (%s).\n",
                software_reason);
     // H/W rendering failed. Fallback to S/W rendering.
-    self->pixel_buffer = g_new0(guint8, SW_RENDERING_PIXEL_BUFFER_SIZE);
     self->texture_gl = NULL;
     self->texture_sw = texture_sw_new(self);
+    // The pixel buffer is owned by the texture (freed when it is finalized).
+    self->pixel_buffer = texture_sw_get_pixel_buffer(self->texture_sw);
     if (fl_texture_registrar_register_texture(texture_registrar,
                                               FL_TEXTURE(self->texture_sw))) {
       mpv_render_param params[] = {
@@ -323,10 +356,24 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
         mpv_render_context_set_update_callback(
             self->render_context,
             [](void* data) {
-              gdk_threads_add_idle(
+              // mpv invokes this with its update lock held, and
+              // |video_output_dispose| clears this callback under the same
+              // lock, so |self| is alive here. Keep at most one idle source
+              // queued & remember its ID, so that dispose can remove it.
+              VideoOutput* self = (VideoOutput*)data;
+              g_mutex_lock(&self->idle_mutex);
+              if (self->idle_source_id != 0 ||
+                  g_atomic_int_get(&self->destroyed)) {
+                g_mutex_unlock(&self->idle_mutex);
+                return;
+              }
+              self->idle_source_id = gdk_threads_add_idle(
                   [](gpointer data) -> gboolean {
                     VideoOutput* self = (VideoOutput*)data;
-                    if (self->destroyed) {
+                    g_mutex_lock(&self->idle_mutex);
+                    self->idle_source_id = 0;
+                    g_mutex_unlock(&self->idle_mutex);
+                    if (g_atomic_int_get(&self->destroyed)) {
                       return FALSE;
                     }
                     g_mutex_lock(&self->mutex);
@@ -335,11 +382,16 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                     if (width > 0 && height > 0) {
                       gint32 size[]{(gint32)width, (gint32)height};
                       gint32 pitch = 4 * (gint32)width;
+                      // Same as the H/W path (#1440): don't block the GTK
+                      // main thread until the frame's target time.
+                      int block_for_target_time = 0;
                       mpv_render_param params[]{
                           {MPV_RENDER_PARAM_SW_SIZE, size},
                           {MPV_RENDER_PARAM_SW_FORMAT, (void*)"rgb0"},
                           {MPV_RENDER_PARAM_SW_STRIDE, &pitch},
                           {MPV_RENDER_PARAM_SW_POINTER, self->pixel_buffer},
+                          {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                           &block_for_target_time},
                           {MPV_RENDER_PARAM_INVALID, (void*)0},
                       };
                       mpv_render_context_render(self->render_context, params);
@@ -351,6 +403,7 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                     return FALSE;
                   },
                   data);
+              g_mutex_unlock(&self->idle_mutex);
             },
             self);
       }
